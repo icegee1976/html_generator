@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>HTML GNRTR</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">HTML GNRTR</p>
+        <h1>文件進來，HTML 出去。</h1>
+      </div>
+      <div class="topbar-meta">
+        <span class="meta-pill">Local-first</span>
+        <span class="meta-pill">OCR PDF</span>
+        <span class="meta-pill">PPTX Ready</span>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="converter">
+        <div class="converter-copy">
+          <p class="mini-label">Drop Zone</p>
+          <h2>把檔案拖進來，剩下交給系統。</h2>
+          <p class="lede">支援文件、PDF、掃描 PDF、投影片。轉完就能直接在 Chrome 預覽、翻譯、下載。</p>
+
+          <div class="micro-grid">
+            <div>
+              <span>保留版面</span>
+              <strong>圖片、表格、頁面結構</strong>
+            </div>
+            <div>
+              <span>保留文字</span>
+              <strong>Chrome 可直接翻譯</strong>
+            </div>
+            <div>
+              <span>下載封裝</span>
+              <strong>自動包進同名資料夾</strong>
+            </div>
+          </div>
+        </div>
+
+        <form id="uploadForm" class="dropzone">
+          <input id="fileInput" name="file" type="file" hidden>
+          <div class="dropzone-head">
+            <p class="dropzone-kicker">選取來源文件</p>
+            <button id="pickFileBtn" class="ghost" type="button">選擇文件</button>
+          </div>
+          <div class="dropzone-body">
+            <h3>拖放文件到這裡</h3>
+            <p>或點右上角選擇檔案</p>
+          </div>
+          <div class="dropzone-foot">
+            <p id="selectedFileLabel">尚未選擇文件</p>
+            <button class="submit" type="submit">轉成 HTML</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="utility-strip">
+        <div class="utility-card">
+          <p class="mini-label">支援格式</p>
+          <p id="formatsLabel">載入中…</p>
+        </div>
+        <div class="utility-card">
+          <p class="mini-label">狀態</p>
+          <p id="statusText">等待文件</p>
+          <div id="warningsBox" class="warnings" hidden></div>
+        </div>
+        <details class="utility-card utility-details">
+          <summary>轉換方式</summary>
+          <p>`doc/docx/txt/odt` 走 HTML 版面輸出；`pdf/ppt/pptx` 走頁面影像加文字層，掃描 PDF 會補 OCR。</p>
+        </details>
+      </section>
+
+      <section id="preview" class="preview-section">
+        <div class="preview-head">
+          <div>
+            <p class="mini-label">Preview</p>
+            <h2 id="previewTitle">轉換完成後，這裡會直接顯示結果。</h2>
+          </div>
+          <a id="downloadLink" class="primary muted" href="#" hidden>下載 HTML 封裝</a>
+        </div>
+        <div class="preview-frame-wrap">
+          <iframe id="previewFrame" title="Converted HTML preview"></iframe>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>
