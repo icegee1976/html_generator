@@ -1,5 +1,6 @@
 ﻿using System.Diagnostics;
 using System.IO.Compression;
+using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Http;
@@ -14,6 +15,9 @@ namespace HtmlGnrtrApp.Services;
 public sealed class DocumentConversionService
 {
     private const int ConversionTimeoutMs = 120_000;
+    public const int MaxUploadSizeMb = 200;
+    public const long MaxUploadBytes = MaxUploadSizeMb * 1024L * 1024L;
+
     private static readonly string[] KnownLibreOfficePaths =
     {
         @"C:\Program Files\LibreOffice\program\soffice.com",
@@ -47,9 +51,34 @@ public sealed class DocumentConversionService
 
     public string OfficeEngineDisplayName => "LibreOffice Headless + Windows OCR";
 
+    public IReadOnlyCollection<OcrLanguageOption> AvailableOcrLanguages
+    {
+        get
+        {
+            try
+            {
+                return OcrEngine.AvailableRecognizerLanguages
+                    .Select(language => new OcrLanguageOption(
+                        language.LanguageTag,
+                        string.IsNullOrWhiteSpace(language.DisplayName) ? language.LanguageTag : language.DisplayName))
+                    .OrderBy(language => language.DisplayName, StringComparer.CurrentCultureIgnoreCase)
+                    .ToArray();
+            }
+            catch
+            {
+                return Array.Empty<OcrLanguageOption>();
+            }
+        }
+    }
+
     public string JobOutputRoot => _jobRoot;
 
     public async Task<ConversionResult> ConvertAsync(IFormFile file, CancellationToken cancellationToken)
+    {
+        return await ConvertAsync(file, new ConversionOptions(null, null), cancellationToken);
+    }
+
+    public async Task<ConversionResult> ConvertAsync(IFormFile file, ConversionOptions options, CancellationToken cancellationToken)
     {
         var extension = Path.GetExtension(file.FileName);
         if (string.IsNullOrWhiteSpace(extension) || !SupportedExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase))
@@ -76,9 +105,15 @@ public sealed class DocumentConversionService
         }
 
         IReadOnlyList<string> warnings;
+        int? pageCount = null;
+        int? renderedPageCount = null;
+
         if (IsPdf(extension))
         {
-            warnings = await RenderPdfDocumentAsHtmlAsync(inputPath, outputDirectory, safeOriginalName, cancellationToken);
+            var pdfResult = await RenderPdfDocumentAsHtmlAsync(inputPath, outputDirectory, safeOriginalName, options, cancellationToken);
+            warnings = pdfResult.Warnings;
+            pageCount = pdfResult.PageCount;
+            renderedPageCount = pdfResult.RenderedPageCount;
         }
         else if (IsPresentation(extension))
         {
@@ -92,7 +127,10 @@ public sealed class DocumentConversionService
                 throw new DocumentConversionException(BuildFailureMessage(pdfLog));
             }
 
-            warnings = await RenderPdfDocumentAsHtmlAsync(pdfPath, outputDirectory, safeOriginalName, cancellationToken, GetWarnings(pdfLog));
+            var pdfResult = await RenderPdfDocumentAsHtmlAsync(pdfPath, outputDirectory, safeOriginalName, options, cancellationToken, GetWarnings(pdfLog));
+            warnings = pdfResult.Warnings;
+            pageCount = pdfResult.PageCount;
+            renderedPageCount = pdfResult.RenderedPageCount;
         }
         else
         {
@@ -121,6 +159,7 @@ public sealed class DocumentConversionService
             warnings = GetWarnings(conversionLog);
         }
 
+        var indexPath = Path.Combine(outputDirectory, "index.html");
         var packageFolderName = $"{Path.GetFileNameWithoutExtension(safeOriginalName)}-html";
         var packageDirectory = Path.Combine(jobDirectory, packageFolderName);
         if (Directory.Exists(packageDirectory))
@@ -138,12 +177,18 @@ public sealed class DocumentConversionService
 
         ZipFile.CreateFromDirectory(packageDirectory, archivePath, CompressionLevel.Fastest, includeBaseDirectory: true);
 
+        var singleHtmlPath = Path.Combine(jobDirectory, $"{packageFolderName}.html");
+        await CreateSingleFileHtmlAsync(outputDirectory, indexPath, singleHtmlPath, cancellationToken);
+
         return new ConversionResult(
             jobId,
             safeOriginalName,
             $"/jobs/{jobId}/output/index.html",
             $"/api/jobs/{jobId}/download",
-            warnings);
+            $"/api/jobs/{jobId}/single",
+            warnings,
+            pageCount,
+            renderedPageCount);
     }
 
     public string? TryGetArchivePath(string jobId)
@@ -157,17 +202,30 @@ public sealed class DocumentConversionService
         return Directory.GetFiles(jobDirectory, "*.zip", SearchOption.TopDirectoryOnly).FirstOrDefault();
     }
 
-    private async Task<IReadOnlyList<string>> RenderPdfDocumentAsHtmlAsync(
+    public string? TryGetSingleHtmlPath(string jobId)
+    {
+        var jobDirectory = Path.Combine(_jobRoot, jobId);
+        if (!Directory.Exists(jobDirectory))
+        {
+            return null;
+        }
+
+        return Directory.GetFiles(jobDirectory, "*.html", SearchOption.TopDirectoryOnly).FirstOrDefault();
+    }
+
+    private async Task<PdfRenderResult> RenderPdfDocumentAsHtmlAsync(
         string pdfPath,
         string outputDirectory,
         string originalFileName,
+        ConversionOptions options,
         CancellationToken cancellationToken,
         IReadOnlyList<string>? inheritedWarnings = null)
     {
         var storageFile = await StorageFile.GetFileFromPathAsync(pdfPath);
         var pdfDocument = await PdfDocument.LoadFromFileAsync(storageFile);
-        var ocrEngine = CreateOcrEngine();
         var warnings = new List<string>();
+        var selectedPages = ParsePageRange(options.PageRange, pdfDocument.PageCount);
+        var ocrEngine = CreateOcrEngine(options.OcrLanguage, warnings);
 
         if (inheritedWarnings is not null)
         {
@@ -185,7 +243,7 @@ public sealed class DocumentConversionService
         html.AppendLine("<head>");
         html.AppendLine("  <meta charset=\"utf-8\" />");
         html.AppendLine("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />");
-        html.AppendLine($"  <meta name=\"x-source-file\" content=\"{System.Net.WebUtility.HtmlEncode(originalFileName)}\" />");
+        html.AppendLine($"  <meta name=\"x-source-file\" content=\"{WebUtility.HtmlEncode(originalFileName)}\" />");
         html.AppendLine("  <title>Converted Document</title>");
         html.AppendLine("  <style>");
         html.AppendLine("    :root { color-scheme: light only; }");
@@ -207,11 +265,11 @@ public sealed class DocumentConversionService
         html.AppendLine("<body>");
         html.AppendLine("  <main>");
         html.AppendLine("    <section class=\"banner\">");
-        html.AppendLine($"      <h1>{System.Net.WebUtility.HtmlEncode(originalFileName)}</h1>");
-        html.AppendLine("      <p>每頁已保留為原始版面影像，下方附上 OCR/文字層，方便 Chrome 自動翻譯直接讀取文字內容。</p>");
+        html.AppendLine($"      <h1>{WebUtility.HtmlEncode(originalFileName)}</h1>");
+        html.AppendLine($"      <p>已輸出 {selectedPages.Count} / {pdfDocument.PageCount} 頁；每頁保留為原始版面影像，下方附上 OCR/文字層，方便 Chrome 自動翻譯直接讀取文字內容。</p>");
         html.AppendLine("    </section>");
 
-        for (uint index = 0; index < pdfDocument.PageCount; index++)
+        foreach (var index in selectedPages)
         {
             cancellationToken.ThrowIfCancellationRequested();
             using var page = pdfDocument.GetPage(index);
@@ -229,11 +287,11 @@ public sealed class DocumentConversionService
             }
 
             html.AppendLine("    <article class=\"page\">");
-            html.AppendLine($"      <h2>Page {index + 1}</h2>");
+            html.AppendLine($"      <h2>Page {index + 1} / {pdfDocument.PageCount}</h2>");
             html.AppendLine($"      <img src=\"{imageName}\" alt=\"Page {index + 1}\" />");
             html.AppendLine($"      <section class=\"ocr{(string.IsNullOrWhiteSpace(recognizedText) ? " empty" : string.Empty)}\" translate=\"yes\">");
             html.AppendLine("        <h3>OCR Text Layer</h3>");
-            html.AppendLine($"        <pre>{System.Net.WebUtility.HtmlEncode(recognizedText)}</pre>");
+            html.AppendLine($"        <pre>{WebUtility.HtmlEncode(recognizedText)}</pre>");
             html.AppendLine("      </section>");
             html.AppendLine("    </article>");
         }
@@ -243,7 +301,10 @@ public sealed class DocumentConversionService
         html.AppendLine("</html>");
 
         await File.WriteAllTextAsync(Path.Combine(outputDirectory, "index.html"), html.ToString(), new UTF8Encoding(false), cancellationToken);
-        return warnings.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        return new PdfRenderResult(
+            warnings.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
+            checked((int)pdfDocument.PageCount),
+            selectedPages.Count);
     }
 
     private async Task<PageRenderResult> RenderPageAsync(PdfPage page, CancellationToken cancellationToken)
@@ -298,19 +359,157 @@ public sealed class DocumentConversionService
         return builder.ToString().Trim();
     }
 
-    private static OcrEngine? CreateOcrEngine()
+    private static OcrEngine? CreateOcrEngine(string? preferredLanguage, ICollection<string> warnings)
     {
+        var availableLanguages = OcrEngine.AvailableRecognizerLanguages.ToArray();
+        var requestedLanguage = preferredLanguage?.Trim();
+
+        if (!string.IsNullOrWhiteSpace(requestedLanguage) && !requestedLanguage.Equals("auto", StringComparison.OrdinalIgnoreCase))
+        {
+            var exactLanguage = availableLanguages.FirstOrDefault(item => item.LanguageTag.Equals(requestedLanguage, StringComparison.OrdinalIgnoreCase));
+            if (exactLanguage is not null)
+            {
+                return OcrEngine.TryCreateFromLanguage(exactLanguage);
+            }
+
+            warnings.Add($"找不到 {requestedLanguage} OCR 語言包，已改用可用語言自動判定。");
+        }
+
         foreach (var candidate in new[] { "zh-Hant", "zh-TW", "en-US", "ja-JP" })
         {
-            var language = OcrEngine.AvailableRecognizerLanguages.FirstOrDefault(item => item.LanguageTag.Equals(candidate, StringComparison.OrdinalIgnoreCase));
+            var language = availableLanguages.FirstOrDefault(item => item.LanguageTag.Equals(candidate, StringComparison.OrdinalIgnoreCase));
             if (language is not null)
             {
                 return OcrEngine.TryCreateFromLanguage(language);
             }
         }
 
-        var fallbackLanguage = OcrEngine.AvailableRecognizerLanguages.FirstOrDefault();
+        var fallbackLanguage = availableLanguages.FirstOrDefault();
         return fallbackLanguage is null ? null : OcrEngine.TryCreateFromLanguage(fallbackLanguage);
+    }
+
+    private static IReadOnlyList<uint> ParsePageRange(string? pageRange, uint pageCount)
+    {
+        if (string.IsNullOrWhiteSpace(pageRange))
+        {
+            return Enumerable.Range(0, checked((int)pageCount)).Select(index => (uint)index).ToArray();
+        }
+
+        var selectedPages = new SortedSet<uint>();
+        foreach (var rawPart in pageRange.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var match = Regex.Match(rawPart, @"^(\d+)(?:-(\d+))?$", RegexOptions.CultureInvariant);
+            if (!match.Success)
+            {
+                throw new UnsupportedDocumentException("頁碼範圍格式錯誤，請使用 1-3,7,10 這類格式。");
+            }
+
+            var start = int.Parse(match.Groups[1].Value);
+            var end = match.Groups[2].Success ? int.Parse(match.Groups[2].Value) : start;
+
+            if (start < 1 || end < start)
+            {
+                throw new UnsupportedDocumentException("頁碼範圍格式錯誤，起始頁必須大於 0，且結束頁不能小於起始頁。");
+            }
+
+            if ((uint)end > pageCount)
+            {
+                throw new UnsupportedDocumentException($"頁碼超出範圍，這份文件只有 {pageCount} 頁。");
+            }
+
+            for (var page = start; page <= end; page++)
+            {
+                selectedPages.Add((uint)(page - 1));
+            }
+        }
+
+        if (selectedPages.Count == 0)
+        {
+            throw new UnsupportedDocumentException("頁碼範圍沒有選到任何頁面。");
+        }
+
+        return selectedPages.ToArray();
+    }
+
+    private static async Task CreateSingleFileHtmlAsync(string outputDirectory, string sourceHtmlPath, string singleHtmlPath, CancellationToken cancellationToken)
+    {
+        var outputRoot = Path.GetFullPath(outputDirectory);
+        var html = await File.ReadAllTextAsync(sourceHtmlPath, cancellationToken);
+
+        html = Regex.Replace(html, @"(?<attr>\s(?:src|href)=)(?<quote>[""'])(?<url>[^""']+)(?<quote2>[""'])", match =>
+        {
+            var dataUri = TryBuildDataUri(outputRoot, match.Groups["url"].Value);
+            if (dataUri is null)
+            {
+                return match.Value;
+            }
+
+            return $"{match.Groups["attr"].Value}{match.Groups["quote"].Value}{dataUri}{match.Groups["quote2"].Value}";
+        }, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        html = InjectIntoHead(html, @"
+<meta name=""x-export-mode"" content=""single-file""/>");
+
+        await File.WriteAllTextAsync(singleHtmlPath, html, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), cancellationToken);
+    }
+
+    private static string? TryBuildDataUri(string outputRoot, string rawUrl)
+    {
+        var decodedUrl = WebUtility.HtmlDecode(rawUrl).Trim();
+        if (string.IsNullOrWhiteSpace(decodedUrl) ||
+            decodedUrl.StartsWith("#", StringComparison.Ordinal) ||
+            decodedUrl.StartsWith("/", StringComparison.Ordinal) ||
+            decodedUrl.Contains(':', StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        var relativePart = decodedUrl.Split('?', '#')[0];
+        if (string.IsNullOrWhiteSpace(relativePart))
+        {
+            return null;
+        }
+
+        var relativePath = Uri.UnescapeDataString(relativePart).Replace('/', Path.DirectorySeparatorChar);
+        var localPath = Path.GetFullPath(Path.Combine(outputRoot, relativePath));
+        var rootWithSeparator = outputRoot.EndsWith(Path.DirectorySeparatorChar)
+            ? outputRoot
+            : outputRoot + Path.DirectorySeparatorChar;
+
+        if (!localPath.StartsWith(rootWithSeparator, StringComparison.OrdinalIgnoreCase) || !File.Exists(localPath))
+        {
+            return null;
+        }
+
+        var mimeType = GetMimeType(localPath);
+        if (mimeType is null)
+        {
+            return null;
+        }
+
+        var bytes = File.ReadAllBytes(localPath);
+        return $"data:{mimeType};base64,{Convert.ToBase64String(bytes)}";
+    }
+
+    private static string? GetMimeType(string path)
+    {
+        return Path.GetExtension(path).ToLowerInvariant() switch
+        {
+            ".apng" => "image/apng",
+            ".avif" => "image/avif",
+            ".bmp" => "image/bmp",
+            ".gif" => "image/gif",
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".png" => "image/png",
+            ".svg" or ".svgz" => "image/svg+xml",
+            ".tif" or ".tiff" => "image/tiff",
+            ".webp" => "image/webp",
+            ".css" => "text/css",
+            ".js" => "text/javascript",
+            ".woff" => "font/woff",
+            ".woff2" => "font/woff2",
+            _ => null
+        };
     }
 
     private async Task<string> RunLibreOfficeAsync(string inputPath, string outputDirectory, string targetFormat, CancellationToken cancellationToken)
@@ -423,7 +622,7 @@ public sealed class DocumentConversionService
         html = InjectIntoHead(html, $@"
 <meta name=""viewport"" content=""width=device-width, initial-scale=1""/>
 <meta name=""color-scheme"" content=""light only""/>
-<meta name=""x-source-file"" content=""{System.Net.WebUtility.HtmlEncode(originalFileName)}""/>
+<meta name=""x-source-file"" content=""{WebUtility.HtmlEncode(originalFileName)}""/>
 <style>
 html {{ overflow-x: auto; }}
 body {{ -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }}
@@ -527,14 +726,23 @@ img, svg, canvas {{ max-width: 100%; }}
     }
 
     private sealed record PageRenderResult(byte[] PngBytes, IRandomAccessStream BitmapStream);
+
+    private sealed record PdfRenderResult(IReadOnlyList<string> Warnings, int PageCount, int RenderedPageCount);
 }
+
+public sealed record ConversionOptions(string? OcrLanguage, string? PageRange);
+
+public sealed record OcrLanguageOption(string LanguageTag, string DisplayName);
 
 public sealed record ConversionResult(
     string JobId,
     string FileName,
     string PreviewUrl,
     string DownloadUrl,
-    IReadOnlyList<string> Warnings);
+    string SingleHtmlUrl,
+    IReadOnlyList<string> Warnings,
+    int? PageCount,
+    int? RenderedPageCount);
 
 public sealed class UnsupportedDocumentException : Exception
 {

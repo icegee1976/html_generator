@@ -9,7 +9,7 @@ builder.Logging.AddConsole();
 
 builder.Services.Configure<FormOptions>(options =>
 {
-    options.MultipartBodyLengthLimit = 200 * 1024 * 1024;
+    options.MultipartBodyLengthLimit = DocumentConversionService.MaxUploadBytes;
 });
 builder.Services.AddSingleton<DocumentConversionService>();
 
@@ -27,7 +27,10 @@ app.UseStaticFiles(new StaticFileOptions
 app.MapGet("/api/formats", (DocumentConversionService service) => Results.Json(new
 {
     formats = service.SupportedExtensions.OrderBy(extension => extension).ToArray(),
-    officeEngine = service.OfficeEngineDisplayName
+    officeEngine = service.OfficeEngineDisplayName,
+    maxUploadMb = DocumentConversionService.MaxUploadSizeMb,
+    ocrLanguages = service.AvailableOcrLanguages,
+    outputs = new[] { "zip", "single-html" }
 }));
 
 app.MapPost("/api/convert", async (HttpRequest request, DocumentConversionService service, CancellationToken cancellationToken) =>
@@ -47,7 +50,10 @@ app.MapPost("/api/convert", async (HttpRequest request, DocumentConversionServic
 
     try
     {
-        var result = await service.ConvertAsync(file, cancellationToken);
+        var options = new ConversionOptions(
+            form["ocrLanguage"].FirstOrDefault(),
+            form["pageRange"].FirstOrDefault());
+        var result = await service.ConvertAsync(file, options, cancellationToken);
         return Results.Json(result);
     }
     catch (UnsupportedDocumentException exception)
@@ -69,6 +75,17 @@ app.MapGet("/api/jobs/{jobId}/download", (string jobId, DocumentConversionServic
     }
 
     return Results.File(archivePath, "application/zip", $"{jobId}.zip");
+});
+
+app.MapGet("/api/jobs/{jobId}/single", (string jobId, DocumentConversionService service) =>
+{
+    var htmlPath = service.TryGetSingleHtmlPath(jobId);
+    if (htmlPath is null || !File.Exists(htmlPath))
+    {
+        return Results.NotFound();
+    }
+
+    return Results.File(htmlPath, "text/html; charset=utf-8", Path.GetFileName(htmlPath));
 });
 
 app.MapGet("/api/health", () => Results.Json(new { ok = true }));
